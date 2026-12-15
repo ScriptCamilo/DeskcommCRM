@@ -24,8 +24,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { audit } from "@/lib/audit";
-import { pausarIaPorAtendimentoManual } from "@/lib/escalacao/atendimento-manual";
+import {
+  pausarIaPorAtendimentoManual,
+  type FalhaDaPausa,
+  type MotivoDaPausaNaoGravada,
+} from "@/lib/escalacao/atendimento-manual";
 import { estamparAtribuicaoDoContato, metadataDoAnuncio } from "@/lib/leads/atribuicao-de-anuncio";
+import { ancoraCtwaDaMensagem } from "@/lib/leads/prova-meta-lead-submitted";
 import {
   ehNumeroInternoDeAviso,
   registrarMensagemIgnorada,
@@ -36,24 +41,36 @@ import { logger } from "@/lib/logger";
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "../archived";
 import { extrairAtribuicaoMeta } from "../atribuicao-de-anuncio-oficial";
 import { aplicarEfeitosPosEntrada } from "../pos-entrada";
-import { encontrarContatoPorTelefone } from "../contato-por-telefone";
+import { encontrarContatoPorTelefone, encontrarContatoPorTelefoneComAnonimizacao } from "../contato-por-telefone";
 import { marcarConversaComMensagem } from "../marcar-conversa";
 import { gravarReacaoDeMensagem } from "../reacao";
 import { canonicalPhoneBR, phoneLookupVariants } from "../phone-variants";
 import type { ChannelTenantScope } from "../types";
 import { nomeDeArquivoLimpo } from "@/lib/messaging/media/nome-de-arquivo";
 import { previaDaMensagem } from "@/lib/messaging/previa-da-mensagem";
+import { ehFalhaTransitoria, type ErroDoBanco } from "@/lib/waha/falha-transitoria";
 import type {
   AppContactSyncEvent,
   InboundMessageEvent,
   OutboundEchoEvent,
   ReactionEvent,
 } from "./webhook";
+import { MOTIVO_CONTATO_ANONIMIZADO, MOTIVO_TITULAR_APAGADO, type ApagadosNoLote } from "./titular-apagado";
 
 type Admin = SupabaseClient;
 
 export type IngestOutcome =
-  | { status: "ingested"; messageId: string; conversationId: string }
+  | {
+      status: "ingested";
+      messageId: string;
+      conversationId: string;
+      /**
+       * A mensagem ENTROU, mas a pausa da IA não foi garantida (#534): o motivo
+       * é nomeado e a falha foi para o audit. Quem lê o desfecho não pode
+       * tratá-lo como "IA pausada".
+       */
+      pausaDaIANaoGravada?: MotivoDaPausaNaoGravada;
+    }
   | { status: "duplicate" }
   | { status: "no_session" }
   /**
@@ -79,7 +96,31 @@ export type IngestOutcome =
    * que entrou coisa na caixa de entrada. `contactId` é o da linha gravada.
    */
   | { status: "synced"; contactId: string }
-  | { status: "failed"; reason: string };
+  /**
+   * `transitoria` diz à rota se vale pedir a reentrega: "o banco não respondeu
+   * agora" (503, a Meta manda de novo) é o oposto de "este dado nunca vai
+   * entrar" (200, e o corpo fica arquivado). A régua é a do canal por QR —
+   * `lib/waha/falha-transitoria.ts`, que na dúvida diz transitória.
+   */
+  | { status: "failed"; reason: string; transitoria: boolean };
+
+/** Sem `erro` e sem id é corrida perdida nas funções de upsert (a dona sumiu no meio): repetir resolve. */
+function falhou(etapa: string, erro: ErroDoBanco | null): IngestOutcome {
+  return {
+    status: "failed",
+    reason: `${etapa}: ${erro?.message ?? "sem resposta"}`,
+    transitoria: ehFalhaTransitoria(erro ?? {}),
+  };
+}
+
+/** A leitura da sessão LANÇA, com o erro do banco em `cause` (`sessionByPhoneNumberId`); aqui vira desfecho. */
+function falhouNaSessao(err: unknown): IngestOutcome {
+  return {
+    status: "failed",
+    reason: err instanceof Error ? err.message : "sessao_do_numero",
+    transitoria: ehFalhaTransitoria((err instanceof Error ? (err.cause as ErroDoBanco) : null) ?? {}),
+  };
+}
 
 /**
  * Sessão dona do número que RECEBEU, **dentro da organização do token**.
@@ -124,6 +165,7 @@ async function sessionByPhoneNumberId(
   if (error) {
     throw new Error(
       `sessao_do_numero: ${error.code ?? "sem_codigo"} ${error.message ?? ""}`.trim(),
+      { cause: error },
     );
   }
   return data;
@@ -197,7 +239,7 @@ export async function ingestMetaInbound(
     } catch (err) {
       // Falhar FECHADO na ação (nada é gravado) e ABERTO na informação: o motivo
       // sobe como `failed` e o chamador o escreve no log e no corpo.
-      return { status: "failed", reason: err instanceof Error ? err.message : "sessao_do_numero" };
+      return falhouNaSessao(err);
     }
   }
   // Sem sessão: a mensagem é de um número que não administramos. Devolver 200 (o
@@ -248,7 +290,7 @@ export async function ingestMetaInbound(
     } as never,
   );
   if (erroContato || !contactId) {
-    return { status: "failed", reason: `contato: ${erroContato?.message ?? "sem id"}` };
+    return falhou("contato", erroContato);
   }
 
   // Clique em anúncio: o `referral` vem na própria mensagem e só nela. Estampar
@@ -262,7 +304,7 @@ export async function ingestMetaInbound(
     { p_org: orgId, p_contact: contactId as string, p_session: sessao.id } as never,
   );
   if (erroConversa || !conversationId) {
-    return { status: "failed", reason: `conversa: ${erroConversa?.message ?? "sem id"}` };
+    return falhou("conversa", erroConversa);
   }
 
   const nomeDoArquivo = nomeDeArquivoLimpo(e.media?.filename);
@@ -288,6 +330,7 @@ export async function ingestMetaInbound(
       media_mime: e.media?.mime ?? null,
       sent_at: e.sentAt.toISOString(),
       metadata: {
+        ...ancoraCtwaDaMensagem(atribuicao),
         ...(e.media ? { meta_media_id: e.media.id, voice: e.media.voice } : {}),
         // Nome original do anexo (#2613) — o cartão do Inbox lê esta chave.
         // Só quando há nome (a Cloud API manda `filename` só em `document`):
@@ -295,6 +338,10 @@ export async function ingestMetaInbound(
         // `metadata` aqui, então nada já gravado é sobrescrito.
         ...(nomeDoArquivo ? { media_filename: nomeDoArquivo } : {}),
         ...(e.sharedContact ? { shared_contact: e.sharedContact } : {}),
+        // Tipo da Meta fora do vocabulário do banco: a linha entra como `text`
+        // e o tipo cru fica aqui (#4580). Só nesse caso — tipo conhecido não
+        // ganha a chave.
+        ...(e.rawType ? { raw_type: e.rawType } : {}),
         // O anúncio DESTA mensagem, não só o primeiro do contato: é o que mostra
         // na conversa que a pessoa voltou por outro anúncio. Ver `metadataDoAnuncio`.
         ...metadataDoAnuncio(atribuicao),
@@ -306,7 +353,7 @@ export async function ingestMetaInbound(
   // 23505 = a mesma `external_id` já entrou. Não é erro: é a Meta re-entregando.
   if (erroInsert) {
     if (erroInsert.code === "23505") return { status: "duplicate" };
-    return { status: "failed", reason: `mensagem: ${erroInsert.message}` };
+    return falhou("mensagem", erroInsert);
   }
 
   // Carimba a conversa — é ISTO que move `last_message_at`, `last_inbound_at` e
@@ -402,7 +449,7 @@ export async function ingestMetaEcho(
     try {
       sessao = await sessionByPhoneNumberId(admin, dono.organizationId, e.phoneNumberId);
     } catch (err) {
-      return { status: "failed", reason: err instanceof Error ? err.message : "sessao_do_numero" };
+      return falhouNaSessao(err);
     }
   }
   if (!sessao) return { status: "no_session" };
@@ -433,7 +480,7 @@ export async function ingestMetaEcho(
     } as never,
   );
   if (erroContato || !contactId) {
-    return { status: "failed", reason: `contato: ${erroContato?.message ?? "sem id"}` };
+    return falhou("contato", erroContato);
   }
 
   const { data: conversationId, error: erroConversa } = await admin.rpc(
@@ -441,7 +488,7 @@ export async function ingestMetaEcho(
     { p_org: orgId, p_contact: contactId as string, p_session: sessao.id } as never,
   );
   if (erroConversa || !conversationId) {
-    return { status: "failed", reason: `conversa: ${erroConversa?.message ?? "sem id"}` };
+    return falhou("conversa", erroConversa);
   }
 
   const nomeDoArquivo = nomeDeArquivoLimpo(e.media?.filename);
@@ -467,6 +514,8 @@ export async function ingestMetaEcho(
         // Mesma regra da recebida (#2613): nome só quando há nome.
         ...(nomeDoArquivo ? { media_filename: nomeDoArquivo } : {}),
         ...(e.sharedContact ? { shared_contact: e.sharedContact } : {}),
+        // Mesma regra da recebida (#4580): o tipo cru, só quando caiu em `text`.
+        ...(e.rawType ? { raw_type: e.rawType } : {}),
       },
     })
     .select("id")
@@ -474,7 +523,7 @@ export async function ingestMetaEcho(
 
   if (erroInsert) {
     if (erroInsert.code === "23505") return { status: "duplicate" };
-    return { status: "failed", reason: `mensagem: ${erroInsert.message}` };
+    return falhou("mensagem", erroInsert);
   }
 
   await marcarConversaComMensagem(admin, {
@@ -504,10 +553,16 @@ export async function ingestMetaEcho(
     }
   }
 
+  let pausaDaIANaoGravada: MotivoDaPausaNaoGravada | undefined;
+  // #534: sem `avisar`, a falha da pausa viraria um `false` que ninguém lê.
   await pausarIaPorAtendimentoManual(admin, {
     organizationId: orgId,
     conversationId: conversationId as string,
     canal: "meta",
+    avisar: (falha) => {
+      pausaDaIANaoGravada = falha.motivo;
+      return avisarPausaNaoGravada(falha);
+    },
   });
 
   await audit({
@@ -524,7 +579,27 @@ export async function ingestMetaEcho(
     },
   });
 
-  return { status: "ingested", messageId, conversationId: conversationId as string };
+  return {
+    status: "ingested",
+    messageId,
+    conversationId: conversationId as string,
+    ...(pausaDaIANaoGravada ? { pausaDaIANaoGravada } : {}),
+  };
+}
+
+/** Aviso durável de que a pausa da IA não foi garantida (#534). */
+function avisarPausaNaoGravada(falha: FalhaDaPausa): Promise<void> {
+  return audit({
+    action: "ai.pausa_nao_gravada",
+    organizationId: falha.organizationId,
+    resourceType: "conversation",
+    resourceId: falha.conversationId,
+    metadata: {
+      canal: falha.canal ?? "meta",
+      motivo: falha.motivo,
+      detalhe: falha.detalhe ?? null,
+    },
+  });
 }
 
 /**
@@ -564,6 +639,13 @@ export async function ingestMetaAppContactSync(
     /** Ver `ingestMetaInbound`: sessão já resolvida pelo token (canal parceiro). */
     channelSessionId?: string;
   },
+  /**
+   * Quais telefones DESTE lote já foram respondidos como apagados a pedido, com
+   * UMA consulta pelo lote (`perguntarTitularesApagadosNoLote`, migration 9321).
+   * Quem ingere um webhook inteiro passa isto para não pagar uma pergunta por
+   * contato. Ausente = pergunta sozinho, para este número (ingestão avulsa).
+   */
+  apagadosNoLote?: ApagadosNoLote,
 ): Promise<IngestOutcome> {
   // Sem nome não há o que gravar — `remove` vem sem nome de propósito.
   const nome = e.name?.trim() ?? "";
@@ -576,7 +658,7 @@ export async function ingestMetaAppContactSync(
     try {
       sessao = await sessionByPhoneNumberId(admin, dono.organizationId, e.phoneNumberId);
     } catch (err) {
-      return { status: "failed", reason: err instanceof Error ? err.message : "sessao_do_numero" };
+      return falhouNaSessao(err);
     }
   }
   // Sessão não é dona do número: o endereço é de OUTRO número, e nada do que ele
@@ -593,7 +675,41 @@ export async function ingestMetaAppContactSync(
     return { status: "ignored", reason: "numero_interno_de_aviso" };
   }
 
-  const existente = await findContactByVariants(admin, orgId, e.phone);
+  // Titular apagado a pedido (LGPD) não volta pela agenda do app. A anonimização
+  // ZERA o telefone do cadastro (`phone_number = null`), então
+  // `findContactByVariants` não acha a ficha e `fn_upsert_wa_contact` — que casa
+  // contato só por `phone_number`/`wa_lid` — INSERIRIA uma ficha nova com o
+  // número e o nome da agenda. A pergunta vem antes de qualquer escrita, com a
+  // mesma régua do importador de histórico (`lib/channels/historico/rodada.ts`):
+  // na dúvida (erro ou resposta que não é sim/não) NÃO cria — falha fechada.
+  // O evento da agenda não traz LID, então a pergunta é só pelo telefone.
+  //
+  // Em LOTE a pergunta já foi feita uma vez, pelo chamador, para todos os
+  // contatos do webhook (`perguntarTitularesApagadosNoLote`, migration 9321):
+  // N consultas viram UMA, e nenhuma por contato. Sem o conjunto, pergunta aqui.
+  const telefoneCanonico = canonicalPhoneBR(telefone);
+  if (apagadosNoLote) {
+    if (apagadosNoLote.has(telefoneCanonico)) {
+      return { status: "ignored", reason: MOTIVO_TITULAR_APAGADO };
+    }
+  } else {
+    const { data: apagado, error: erroApagado } = await admin.rpc(
+      "fn_titular_apagado_a_pedido" as never,
+      { p_org: orgId, p_telefone: telefoneCanonico, p_lid: null } as never,
+    );
+    if (erroApagado || typeof apagado !== "boolean") {
+      return falhou("titular_apagado", erroApagado);
+    }
+    if (apagado) return { status: "ignored", reason: MOTIVO_TITULAR_APAGADO };
+  }
+
+  // A ficha que JÁ está anonimizada também não recebe nada de volta — inclusive
+  // quando a marca da 0750 não existe, porque a anonimização é anterior a ela e
+  // não tem backfill possível (o telefone já tinha sido zerado). Achada por
+  // variante ou por telefone extra, ela é pulada: o `.eq("is_anonymized", false)`
+  // que o update do nome já tinha não impedia o upsert de criar o telefone.
+  const existente = await encontrarContatoPorTelefoneComAnonimizacao(admin, orgId, e.phone);
+  if (existente?.is_anonymized) return { status: "ignored", reason: MOTIVO_CONTATO_ANONIMIZADO };
   const phone = existente?.phone_number
     ? canonicalPhoneBR(existente.phone_number)
     : canonicalPhoneBR(telefone);
@@ -612,7 +728,7 @@ export async function ingestMetaAppContactSync(
     } as never,
   );
   if (erroContato || !contactId) {
-    return { status: "failed", reason: `contato: ${erroContato?.message ?? "sem id"}` };
+    return falhou("contato", erroContato);
   }
 
   const { error: erroNome } = await admin
@@ -622,7 +738,7 @@ export async function ingestMetaAppContactSync(
     .eq("organization_id", orgId)
     .eq("is_anonymized", false);
   if (erroNome) {
-    return { status: "failed", reason: `nome_da_agenda: ${erroNome.message}` };
+    return falhou("nome_da_agenda", erroNome);
   }
 
   return { status: "synced", contactId: contactId as string };
@@ -663,7 +779,7 @@ export async function ingestMetaReaction(
     try {
       sessao = await sessionByPhoneNumberId(admin, dono.organizationId, e.phoneNumberId);
     } catch (err) {
-      return { status: "failed", reason: err instanceof Error ? err.message : "sessao_do_numero" };
+      return falhouNaSessao(err);
     }
   }
   // Número que não administramos: 200 e nada gravado, como nas outras duas.
@@ -705,7 +821,13 @@ export async function ingestMetaReaction(
     canal: "meta",
   });
 
-  if (desfecho.status === "falha") return { status: "failed", reason: desfecho.motivo };
+  if (desfecho.status === "falha") {
+    return {
+      status: "failed",
+      reason: desfecho.motivo,
+      transitoria: ehFalhaTransitoria({ code: desfecho.codigo }),
+    };
+  }
   // O descarte com log já saiu de `gravarReacaoDeMensagem`; aqui fica o
   // desfecho contável que a rota escreve no corpo da resposta.
   if (desfecho.status === "sem_alvo") return { status: "ignored", reason: "reacao_sem_alvo" };
