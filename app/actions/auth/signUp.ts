@@ -4,6 +4,10 @@ import { headers } from "next/headers";
 
 import { ipDoCliente } from "@/lib/http/ip-do-cliente";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { moduloLigado } from "@/lib/instalacao/modulos";
+import { cadastroExigeEscolhaDePlano, lerPlanosDoCadastro } from "@/lib/cobranca/cadastro";
+import { criarIntencaoDeContratacao } from "@/lib/cobranca/intencao-assinada";
 import {
   signupSchema,
   signupComConviteSchema,
@@ -11,11 +15,27 @@ import {
   type SignupComConviteInput,
 } from "@/lib/auth/schemas";
 import { verifyInviteToken } from "@/lib/auth/invite-token";
+import { validarSenhaComContexto } from "@/lib/auth/senha-contextual";
+import { parseAcceptLanguage } from "@/lib/i18n/idiomas";
 import { criarContaDeConvite, lerConfigPublicaDoGoTrue } from "@/lib/auth/convite-no-gotrue";
 import { modoDeCadastro } from "@/lib/auth/politica-de-cadastro";
 import { audit, hashEmail } from "@/lib/audit";
 import { authRateLimited, AUTH_LIMITS } from "@/lib/auth/rate-limit";
 import { env } from "@/lib/env";
+import {
+  CHAVE_FUSO_DO_CADASTRO,
+  CHAVE_IDIOMA_DO_CADASTRO,
+  pistasParaGuardar,
+} from "@/lib/auth/perfil-da-empresa-nova";
+
+/** As pistas saneadas, nas chaves que o provisionamento lê. */
+function metadadosDasPistas(pistas: { idioma?: string; fuso?: string } | undefined): Record<string, string> {
+  const limpas = pistasParaGuardar(pistas ?? {});
+  return {
+    ...(limpas.idioma ? { [CHAVE_IDIOMA_DO_CADASTRO]: limpas.idioma } : {}),
+    ...(limpas.fuso ? { [CHAVE_FUSO_DO_CADASTRO]: limpas.fuso } : {}),
+  };
+}
 
 export type SignUpResult =
   | {
@@ -50,13 +70,20 @@ export type SignUpResult =
        * anti-enumeração abaixo. Os dois convivem sem se confundir: a recusa por
        * política é decidida ANTES de tocar no GoTrue, então numa instalação
        * fechada quem chega sem convite nunca chega a saber se o e-mail existe.
+       *
+       * `email_indisponivel`: o provedor de auth não conseguiu mandar o e-mail
+       * de confirmação — é a instalação sem e-mail configurado no serviço de
+       * login, não um soluço. Tentar de novo nunca funciona; quem resolve é
+       * quem administra.
        */
       error:
         | "validation_error"
         | "rate_limited"
         | "signup_failed"
+        | "password_too_long"
         | "somente_convite"
-        | "conta_ja_existe";
+        | "conta_ja_existe"
+        | "email_indisponivel";
       details?: Record<string, unknown>;
     };
 
@@ -79,6 +106,13 @@ export async function signUp(
    * token com o e-mail que o provedor de auth confirmou.
    */
   inviteToken?: string,
+  /**
+   * O idioma em que a tela de cadastro foi desenhada e o fuso do navegador.
+   * Viajam no `user_metadata` até `/auth/confirm`, onde a empresa NASCE com eles
+   * (`lib/auth/perfil-da-empresa-nova.ts`). São pistas, não autoridade: só
+   * idioma servido e fuso que o `Intl` reconhece passam do saneamento.
+   */
+  pistas?: { idioma?: string; fuso?: string },
 ): Promise<SignUpResult> {
   const temConvite = typeof inviteToken === "string" && inviteToken.trim() !== "";
   const parsed = temConvite
@@ -108,6 +142,7 @@ export async function signUp(
   // aqui não é erro do usuário — é tentativa de entrar em organização alheia
   // colando um token que chegou para outra pessoa.
   let convite: string | null = null;
+  let conviteOrgId: string | null = null;
   if (temConvite && inviteToken) {
     const payload = verifyInviteToken(inviteToken);
     if (!payload) {
@@ -117,6 +152,7 @@ export async function signUp(
       return { ok: false, error: "validation_error", details: { invite: ["email_divergente"] } };
     }
     convite = inviteToken;
+    conviteOrgId = payload.organization_id;
   }
 
   // ── A AUTORIDADE da política de cadastro ──────────────────────────────────
@@ -133,6 +169,41 @@ export async function signUp(
       userAgent,
     });
     return { ok: false, error: "somente_convite" };
+  }
+
+  const erroDeContexto = await validarSenhaComContexto({
+    senha: parsed.data.password,
+    email: parsed.data.email,
+    organizationId: conviteOrgId,
+    idioma: pistas?.idioma ?? parseAcceptLanguage(hdrs.get("accept-language")),
+  });
+  if (erroDeContexto) {
+    return { ok: false, error: "validation_error", details: { password: [erroDeContexto] } };
+  }
+
+  const planoEscolhido = !convite && "cobranca_plan_id" in parsed.data ? parsed.data.cobranca_plan_id : undefined;
+  let planoDaContratacao: string | null = null;
+  if (!convite) {
+    const admin = createAdminClient();
+    if (await moduloLigado(admin, "cobranca")) {
+      // Recusa ANTES de criar a conta no GoTrue o que o gatilho da 0679 recusaria
+      // depois — senão o usuário ficaria órfão, sem organização. Leitura dos
+      // PLANOS que falha recusa: é ação, não informação. A da CHAVE do módulo, não:
+      // `moduloLigado` trata a falha como "desligado", e aí a conta nasce e quem
+      // decide é o gatilho; se ele recusar, a saída é /get-started, que pede o plano.
+      const planos = await lerPlanosDoCadastro(admin);
+      if (planoEscolhido) {
+        if (!planos?.oferecidos.some((p) => p.id === planoEscolhido)) {
+          return { ok: false, error: "validation_error", details: { cobranca_plan_id: ["plano_indisponivel"] } };
+        }
+      } else if (!planos || cadastroExigeEscolhaDePlano(planos)) {
+        return { ok: false, error: "validation_error", details: { cobranca_plan_id: ["plano_obrigatorio"] } };
+      }
+      if ("continuar_pagamento" in parsed.data && parsed.data.continuar_pagamento === true && planoEscolhido) {
+        const oferecido = planos?.oferecidos.find((p) => p.id === planoEscolhido);
+        if (oferecido?.trial_dias === 0) planoDaContratacao = oferecido.id;
+      }
+    }
   }
 
   // ── O GoTrue com o cadastro público FECHADO (#1653) ──────────────────────────
@@ -174,6 +245,7 @@ export async function signUp(
       });
       if (criada.motivo === "conta_ja_existe") return { ok: false, error: "conta_ja_existe" };
       if (criada.motivo === "rate_limited") return { ok: false, error: "rate_limited" };
+      if (criada.motivo === "email_de_confirmacao_falhou") return { ok: false, error: "email_indisponivel" };
       return { ok: false, error: "signup_failed" };
     }
 
@@ -208,7 +280,11 @@ export async function signUp(
             invite_token: convite,
             full_name: (parsed.data as SignupComConviteInput).full_name,
           }
-        : { org_name: (parsed.data as SignupInput).org_name },
+        : {
+            org_name: (parsed.data as SignupInput).org_name,
+            ...(planoEscolhido ? { cobranca_plan_id: planoEscolhido } : {}),
+            ...metadadosDasPistas(pistas),
+          },
     },
   });
 
@@ -249,6 +325,27 @@ export async function signUp(
       return { ok: false, error: "conta_ja_existe" };
     }
 
+    // ── A SENHA LONGA DEMAIS TAMBÉM TEM CAUSA PRÓPRIA ─────────────────────
+    //
+    // O schema já recusa acima de 72 bytes (#4313), mas a régua daqui e a do
+    // GoTrue podem divergir numa versão futura — e aí a tela voltaria a dizer
+    // "Não foi possível criar a conta. Tente novamente.", que não diz o que
+    // corrigir. Causa conhecida tem código próprio: `password_too_long`, a
+    // mesma frase de campo que a tela de nova senha mostra.
+    if (/cannot be longer than 72 characters/i.test(error.message)) {
+      await audit({
+        action: "auth.signup_failed",
+        metadata: {
+          email_hash: hashEmail(parsed.data.email),
+          reason: "senha_longa_demais",
+        },
+        requestId,
+        ip,
+        userAgent,
+      });
+      return { ok: false, error: "password_too_long" };
+    }
+
     await audit({
       action: "auth.signup_failed",
       metadata: {
@@ -259,13 +356,25 @@ export async function signUp(
       ip,
       userAgent,
     });
+    // Medido numa VPS v1.85.0: GoTrue sem SMTP devolve 500 "Error sending
+    // confirmation email", e a tela mandava "Tente novamente" — seis vezes na
+    // trilha, nenhuma podia dar certo. Não fura a anti-enumeração: conta que já
+    // existe recebe sucesso ofuscado sem e-mail, então nunca chega aqui.
+    if (/error sending/i.test(error.message)) return { ok: false, error: "email_indisponivel" };
     return { ok: false, error: "signup_failed" };
   }
 
   await audit({
     action: "auth.signup_requested",
     actorUserId: data.user?.id ?? null,
-    metadata: { email_hash: hashEmail(parsed.data.email) },
+    metadata: {
+      email_hash: hashEmail(parsed.data.email),
+      // identities=[] é resposta ofuscada de conta existente, sem autorização
+      // para registrar intenção em nome daquela pessoa.
+      ...(planoDaContratacao && (data.user?.identities?.length ?? 0) > 0
+        ? { contratacao: criarIntencaoDeContratacao(data.user!.id, planoDaContratacao) }
+        : {}),
+    },
     requestId,
     ip,
     userAgent,

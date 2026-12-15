@@ -9,12 +9,19 @@ import type { AvisoDaRegua } from "@/lib/cobranca/vocabulario";
 import { traduzir } from "@/lib/i18n/dicionario";
 import type { Idioma } from "@/lib/i18n/idiomas";
 
-export type AssuntoDoAviso = AvisoDaRegua | "liberada";
+export type AssuntoDoAviso = AvisoDaRegua | "liberada" | "primeiro_pagamento";
 
 export interface TextoDoAviso {
   readonly titulo: string;
   readonly corpo: string;
   readonly severidade: "info" | "warn" | "critical";
+  /**
+   * Botão próprio do e-mail, com o caminho relativo à raiz do app (#5800). Sem
+   * ele o e-mail usa o botão de cobrança (link de pagamento, ou "Abrir plano e
+   * cobrança"). O aviso gravado na Central ignora este campo: lá o item leva
+   * para a tela do próprio aviso.
+   */
+  readonly caminhoDoBotao?: { rotulo: string; caminho: string };
 }
 
 const FUSO_PADRAO = "America/Sao_Paulo";
@@ -61,19 +68,27 @@ export function textoDoAviso(
             severidade: "warn",
           };
     case "suspende_em_breve":
+      // Três destinos, três frases (#2753): quem nunca pagou nada recebe a
+      // suspensão do teste, sem a tolerância de 5–30 dias do pagamento atrasado.
       return {
         titulo: comData("Sua conta será suspensa em {data}"),
         corpo: t(
           o.origem === "cancelamento"
             ? "Você cancelou a assinatura. Assine de novo em Plano e cobrança para continuar usando."
-            : "A suspensão acontece se o pagamento não for confirmado até lá. Pague pelo link para evitar.",
+            : o.origem === "teste"
+              ? "Seu teste grátis terminou e não identificamos pagamento. Assine em Plano e cobrança até a data da suspensão para manter a conta ativa."
+              : "A suspensão acontece se o pagamento não for confirmado até lá. Pague pelo link para evitar.",
         ),
         severidade: "critical",
       };
     case "suspensa":
       return {
-        titulo: t("Conta suspensa por falta de pagamento"),
-        corpo: t("A empresa volta a funcionar sozinha, na hora, assim que o pagamento for confirmado."),
+        titulo: o.origem === "teste" ? t("Conta suspensa: o teste grátis terminou") : t("Conta suspensa por falta de pagamento"),
+        corpo: t(
+          o.origem === "teste"
+            ? "Seu teste grátis acabou sem pagamento, então a conta foi suspensa. Assine em Plano e cobrança para reativar na hora."
+            : "A empresa volta a funcionar sozinha, na hora, assim que o pagamento for confirmado.",
+        ),
         severidade: "critical",
       };
     case "liberada":
@@ -81,6 +96,16 @@ export function textoDoAviso(
         titulo: t("Sua conta foi liberada"),
         corpo: t("Recebemos o pagamento e tudo voltou a funcionar. As conversas que chegaram durante a suspensão estão na Central, para revisão."),
         severidade: "info",
+      };
+    case "primeiro_pagamento":
+      // #5800: quem paga a ENTRADA nunca teve o CRM funcionando. "Voltou a
+      // funcionar" e "as conversas da suspensão" descrevem uma perda que este
+      // cliente não teve — o primeiro e-mail do produto não pode assustar.
+      return {
+        titulo: t("Pagamento confirmado: seu CRM está liberado"),
+        corpo: t("Recebemos o seu pagamento. Entre no CRM para conectar o WhatsApp e configurar o seu assistente."),
+        severidade: "info",
+        caminhoDoBotao: { rotulo: t("Entrar no CRM"), caminho: "/app" },
       };
   }
 }

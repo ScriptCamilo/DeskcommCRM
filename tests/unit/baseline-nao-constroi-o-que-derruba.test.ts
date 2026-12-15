@@ -97,8 +97,29 @@ interface Ocorrencia {
   pos: number;
 }
 
+/**
+ * A linha (1-based) de uma posição do texto. As quebras de linha de cada texto são achadas UMA
+ * vez e a linha sai por busca binária: o `slice(0, pos).split("\n")` de antes copiava e partia o
+ * arquivo inteiro a cada chamada, e a cerca das concessões o chama por grant/revoke — quadrático
+ * no baseline, 6 s parada e acima de 15 s com a suíte inteira em paralelo (R43, regra 3: baixar o
+ * custo da varredura sem reduzir o que ela cobre). O resultado é o mesmo: quebras antes de `pos`, + 1.
+ */
+const QUEBRAS_POR_TEXTO = new Map<string, number[]>();
 function linhaDe(sql: string, pos: number): number {
-  return sql.slice(0, pos).split("\n").length;
+  let quebras = QUEBRAS_POR_TEXTO.get(sql);
+  if (!quebras) {
+    quebras = [];
+    for (let i = sql.indexOf("\n"); i !== -1; i = sql.indexOf("\n", i + 1)) quebras.push(i);
+    QUEBRAS_POR_TEXTO.set(sql, quebras);
+  }
+  let baixo = 0;
+  let alto = quebras.length;
+  while (baixo < alto) {
+    const meio = (baixo + alto) >> 1;
+    if (quebras[meio]! < pos) baixo = meio + 1;
+    else alto = meio;
+  }
+  return baixo + 1;
 }
 
 /** O bloco `do $tag$ … $tag$` que contém a posição, se houver. Fecha no próximo `$tag$`. */
@@ -829,6 +850,15 @@ describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", (
     ).toEqual([]);
   });
 
+  it("a linha achada por busca binária é a mesma do slice + split, em todo grant e revoke do arquivo", () => {
+    // O `linhaDe` de antes, inline, como régua: o atalho só vale se não mudar a resposta (R43, regra 3).
+    const devagar = (pos: number) => SQL.slice(0, pos).split("\n").length;
+    const posicoes = [...SQL.matchAll(/\b(grant|revoke)\b/gi)].map((m) => m.index!);
+    expect(posicoes.length).toBeGreaterThan(100);
+    const amostra = posicoes.filter((_, i) => i % Math.ceil(posicoes.length / 60) === 0);
+    for (const pos of [0, ...amostra, SQL.length]) expect(linhaDe(SQL, pos), `posição ${pos}`).toBe(devagar(pos));
+  });
+
   it("nenhuma policy é reinstalada numa versão intermediária diferente da final", () => {
     expect(
       redefinicoesIntermediarias(SQL),
@@ -847,5 +877,60 @@ describe("baseline.sql não reconstrói o que ele mesmo derruba ou substitui", (
     const linhas = SQL.split("\n");
     const janela = linhas.slice(Math.max(0, par!.linhaDaCriacao - 8), par!.linhaDaCriacao).join("\n");
     expect(janela).toMatch(/if not exists \(\s*select 1 from pg_constraint\s+where conname = 'ai_models_unique'/);
+  });
+
+  /**
+   * A CATRACA NOMINAL DO #881 — e a guarda do outro lado da mesma moeda.
+   *
+   * Os dois índices únicos do acervo POR AGENTE (`ai_kbv_one_active_per_agent`,
+   * `ai_knowledge_sources_unique_per_agent`) nasceram no corpo do dump e eram
+   * derrubados pelo apêndice da 0181. Saíram do corpo no #997 (`f0ccfe8d0`),
+   * quando o modelo passou a contar versão POR MATERIAL: num agente com dois
+   * materiais do mesmo tipo, cada um com a sua versão 1, o `CREATE UNIQUE INDEX`
+   * do dump falha — medido em pg17 com esta fixture, `could not create unique
+   * index`.
+   *
+   * A regra de classe acima já pega a volta deles, mas ela lê uma LISTA de formas
+   * e o cabeçalho declara que `execute format(…)` montado por concatenação fica
+   * fora. Este caso não depende de forma nenhuma: pergunta pelo NOME, e por isso
+   * continua de pé mesmo que o dump seja regerado com outra grafia.
+   *
+   * O outro lado: o `drop index if exists` do apêndice NÃO é sobra. Recriados os
+   * dois índices à mão — o estado de um clone anterior à 0181 — e reaplicado o
+   * baseline inteiro em pg17, eles somem: 2 antes, 0 depois. Quem apagasse o drop
+   * como "órfão" deixaria esse clone com o índice do modelo antigo, e o segundo
+   * material do mesmo tipo colidiria. Nenhuma regra deste arquivo sente falta de
+   * um drop sem `create` anterior — esta sente.
+   */
+  it("os dois índices do #881 não voltam ao dump, e os drops que os removem seguem no apêndice", () => {
+    const NOMES_DA_0181 = ["ai_kbv_one_active_per_agent", "ai_knowledge_sources_unique_per_agent"];
+
+    const criacoes = NOMES_DA_0181.flatMap((nome) =>
+      [...SQL.matchAll(new RegExp(`create\\s+(?:unique\\s+)?index[^;]*\\b${nome}\\b`, "gi"))].map(
+        (m) => `${nome}: criado na linha ${linhaDe(SQL, m.index!)}`,
+      ),
+    );
+    expect(
+      criacoes,
+      "Índice do modelo antigo de acervo voltou ao baseline. Ele é derrubado pelo apêndice da 0181 e, " +
+        "num clone com dois materiais do mesmo tipo, o CREATE UNIQUE INDEX falha no meio do update.\n",
+    ).toEqual([]);
+
+    const drops = Object.fromEntries(
+      NOMES_DA_0181.map((nome) => [
+        nome,
+        [...SQL.matchAll(new RegExp(`drop\\s+index\\s+if\\s+exists\\s+(?:public\\.)?"?${nome}"?\\s*;`, "gi"))].map(
+          (m) => linhaDe(SQL, m.index!),
+        ),
+      ]),
+    );
+    expect(
+      drops,
+      "O `drop index if exists` do apêndice é carga útil, não sobra: é ele que limpa o índice do modelo " +
+        "antigo num clone anterior à 0181 (medido em pg17: 2 índices antes do update, 0 depois).\n",
+    ).toEqual({
+      ai_kbv_one_active_per_agent: [expect.any(Number)],
+      ai_knowledge_sources_unique_per_agent: [expect.any(Number)],
+    });
   });
 });

@@ -23,7 +23,7 @@ const BASE = `/api/v1/admin/tenants/${ORG}/assinatura`;
 const BASICO = { id: "cccccccc-0000-4000-8000-000000000001", nome: "Básico", arquivado_em: null };
 const PRO = { id: "cccccccc-0000-4000-8000-000000000002", nome: "Pro", arquivado_em: null };
 const VELHO = { id: "cccccccc-0000-4000-8000-000000000003", nome: "Velho", arquivado_em: "2026-09-01T00:00:00Z" };
-const EM_TESTE = { plano_id: BASICO.id, estado: "trial" as const, trial_ate: "2026-10-10T12:00:00Z", prazo_extra_ate: null, provedor: null, plano_agendado_id: null, proximo_vencimento: null };
+const EM_TESTE = { plano_id: BASICO.id, estado: "trial" as const, trial_ate: "2026-10-10T12:00:00Z", prazo_extra_ate: null, provedor: null, plano_agendado_id: null, proximo_vencimento: null, pagamento_manual_em: null };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -192,5 +192,17 @@ describe("link de pagamento", () => {
     expect(screen.queryByLabelText("Link de pagamento")).toBeNull();
     expect(h.refresh).not.toHaveBeenCalled();
     expect((gerar() as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe("#2961: exceção do B (revendedor sem plano nenhum: a empresa nasce isenta)", () => {
+  it("⭐ isenta e sem plano nenhum: sem botão de gerar link, sem campo de documento, só o caminho para criar um plano", () => {
+    render(<CardDeCobranca orgId={ORG} planos={[]} assinatura={null} suspensaPorCobranca={false} rotuloAntigo={null} pedeDocumento />);
+    expect(screen.getByText("Isenta: não paga e não tem limites.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Gerar link de pagamento" })).toBeNull();
+    expect(screen.queryByLabelText("CPF ou CNPJ de quem paga")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Atribuir plano" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Tornar isenta" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Criar um plano em Cobrança" }).getAttribute("href")).toBe("/admin/cobranca");
   });
 });
